@@ -2,6 +2,8 @@
 
 A lightweight Discord Rich Presence (`.asi`) mod for **Need for Speed: Most Wanted (2005)** (`speed.exe`).
 
+![NFSMW Discord Rich Presence](source/NFSMW_Discord_RPC.png)
+
 ---
 
 ## Features

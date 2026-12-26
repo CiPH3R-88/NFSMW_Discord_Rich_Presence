@@ -1,4 +1,4 @@
-# NFSMW Discord Rich Presence ![Latest Release Downloads](https://img.shields.io/github/downloads/CiPH3R-88/NFSMW-Discord-Rich-Presence/total)
+# NFSMW Discord Rich Presence ![Latest Release Downloads](https://img.shields.io/github/downloads/CiPH3R-88/NFSMW_Discord_Rich_Presence/total)
 
 A lightweight Discord Rich Presence (`.asi`) mod for **Need for Speed: Most Wanted (2005)** (`speed.exe`).
 

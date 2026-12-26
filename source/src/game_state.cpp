@@ -10,7 +10,7 @@
 
 namespace {
 
-// Verified speed.exe v1.3 IDA addresses
+// Verified speed.exe v1.3 addresses (see IDA_Findings.md)
 constexpr std::uintptr_t kAddr_TheGameFlowManager     = 0x925E90;
 constexpr std::uintptr_t kAddr_FEDatabase             = 0x91CF90;
 constexpr std::uintptr_t kAddr_cFEng_mInstance        = 0x91CADC;
@@ -200,11 +200,18 @@ void ReadInGameSEH(GameSnapshot& out)
         if (vehicle) {
             auto** vehVtbl = *reinterpret_cast<void***>(vehicle);
 
-            // IVehicle::GetCarType() at vtable slot 15 (+0x3C)
-            using GetCarType_t = int(__thiscall*)(void*);
-            const int carType = reinterpret_cast<GetCarType_t>(vehVtbl[15])(vehicle);
-            if (const char* carName = VehicleNames::ResolveByCarTypeIndex(carType))
-                out.vehicleName = carName;
+            // Try IVehicle::GetVehicleKey() at vtable slot 20 first (exact pvehicle VLT hash)
+            using GetVehicleKey_t = std::uint32_t(__thiscall*)(void*);
+            const std::uint32_t vehicleKey = reinterpret_cast<GetVehicleKey_t>(vehVtbl[20])(vehicle);
+            out.vehicleName = VehicleNames::ResolveByVehicleKey(vehicleKey);
+
+            // Fall back to IVehicle::GetCarType() at vtable slot 15 (+0x3C) for cops/traffic/etc.
+            if (out.vehicleName.empty()) {
+                using GetCarType_t = int(__thiscall*)(void*);
+                const int carType = reinterpret_cast<GetCarType_t>(vehVtbl[15])(vehicle);
+                if (const char* carName = VehicleNames::ResolveByCarTypeIndex(carType))
+                    out.vehicleName = carName;
+            }
 
             // IVehicle::GetVehicleAI() at vtable +0xAC (slot 43) -> IVehicleAI::GetPursuit() at slot 40
             using GetVehicleAI_t = void*(__thiscall*)(void*);

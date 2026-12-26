@@ -16,8 +16,6 @@ std::string g_lastDetails;
 std::string g_lastState;
 std::string g_lastSmallKey;
 std::string g_lastSmallText;
-GameModeKind g_lastMode     = GameModeKind::Unknown;
-std::string g_lastEvent;
 int64_t     g_startTime     = 0;
 
 void FormatPresence(const GameSnapshot& snap,
@@ -199,12 +197,6 @@ void Update(const GameSnapshot& snap)
     std::string smallKey;
     std::string smallText;
     FormatPresence(snap, details, state, smallKey, smallText);
-
-    if (snap.mode != g_lastMode || snap.eventName != g_lastEvent) {
-        g_startTime = static_cast<int64_t>(std::time(nullptr));
-        g_lastMode = snap.mode;
-        g_lastEvent = snap.eventName;
-    }
 
     if (details == g_lastDetails &&
         state == g_lastState &&

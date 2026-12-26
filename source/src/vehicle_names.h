@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,8 +25,21 @@ inline constexpr std::uintptr_t kAddr_GetLocalizedString     = 0x56BC10;
 inline constexpr std::uintptr_t kAddr_FECarRecordGetNameHash = 0x591160;
 inline constexpr unsigned int   kDefaultStringErrorHash      = 0x9BB9CCC3u;
 
-inline std::mutex                                g_vltMutex;
+inline constexpr std::uintptr_t kAddr_AttribDatabase         = 0x0090DCBC;
+inline constexpr std::uintptr_t kAddr_AttribGetClass         = 0x00455BC0;
+inline constexpr std::uintptr_t kAddr_AttribGetFirstColl     = 0x00456B00;
+inline constexpr std::uintptr_t kAddr_AttribGetNextColl      = 0x00456B20;
+inline constexpr std::uintptr_t kAddr_AttribGetColl          = 0x00455960;
+inline constexpr std::uintptr_t kAddr_AttribGetAttrPtr       = 0x00454810;
+inline constexpr std::uint32_t  kClassKey_Frontend           = 0x85885722u;
+inline constexpr std::uint32_t  kClassKey_PVehicle           = 0x4A97EC8Fu;
+inline constexpr std::uint32_t  kFieldHash_Frontend          = 0x85885722u;
+inline constexpr std::uint32_t  kFieldHash_Manufacturer      = 0xBAF4AB4Cu;
+
+inline std::mutex                                    g_vltMutex;
 inline std::unordered_map<std::uint32_t, std::string> g_vltDict;
+inline std::unordered_map<std::uint32_t, std::string> g_frontendCarNames;
+inline bool                                          g_frontendMapBuilt = false;
 
 /// Black Box engine VLT32 string hash.
 inline std::uint32_t VltHash32(const std::string& s)
@@ -183,9 +198,179 @@ inline const char* TryLocalizedKey(const char* key)
     return (localized && localized[0]) ? localized : nullptr;
 }
 
+inline std::string ResolveFrontendCollection(void* frontendCls, std::uint32_t feCollKey,
+                                             std::uint32_t* outDefaultCarKey = nullptr,
+                                             std::string* outModelLower = nullptr)
+{
+    if (!frontendCls || !feCollKey || feCollKey == 0xDEFA017u)
+        return {};
+
+    using GetColl_t = void*(__thiscall*)(void*, std::uint32_t);
+    void* col = reinterpret_cast<GetColl_t>(kAddr_AttribGetColl)(frontendCls, feCollKey);
+    if (!col)
+        return {};
+
+    const auto* bytes = static_cast<const std::uint8_t*>(col);
+    const auto* parent = *reinterpret_cast<const std::uint8_t* const*>(bytes + 0x10);
+    const auto* layout = *reinterpret_cast<const std::uint8_t* const*>(bytes + 0x18);
+    if (!layout)
+        return {};
+
+    if (outDefaultCarKey)
+        *outDefaultCarKey = *reinterpret_cast<const std::uint32_t*>(layout + 0x10);
+
+    const char* collName = *reinterpret_cast<const char* const*>(layout + 0x18);
+    std::uint32_t mfgHash = *reinterpret_cast<const std::uint32_t*>(layout + 0x40);
+
+    // Walk mParent for inherited manufacturer attribute if not set on the leaf
+    if (!mfgHash) {
+        using GetAttrPtr_t = void*(__thiscall*)(void*, std::uint32_t, int);
+        void* walk = col;
+        while (walk) {
+            const auto* wBytes = static_cast<const std::uint8_t*>(walk);
+            void* wParent = *reinterpret_cast<void* const*>(wBytes + 0x10);
+            void* wLayout = *reinterpret_cast<void* const*>(wBytes + 0x18);
+            struct FakeAttribInst { void* owner; void* collection; void* layoutPtr; };
+            FakeAttribInst inst{ nullptr, walk, wLayout };
+            if (const auto* val = static_cast<const std::uint32_t*>(
+                    reinterpret_cast<GetAttrPtr_t>(kAddr_AttribGetAttrPtr)(&inst, kFieldHash_Manufacturer, 0))) {
+                if (*val) {
+                    mfgHash = *val;
+                    break;
+                }
+            }
+            walk = wParent;
+        }
+    }
+
+    std::string mfg;
+    if (mfgHash)
+        mfg = ResolveByVltHash(mfgHash);
+    if (mfg.empty() && parent) {
+        const auto* parentLayout = *reinterpret_cast<const std::uint8_t* const*>(parent + 0x18);
+        if (parentLayout) {
+            const char* parentName = *reinterpret_cast<const char* const*>(parentLayout + 0x18);
+            if (parentName && parentName[0])
+                mfg = parentName;
+        }
+    }
+
+    if (!collName || !collName[0] || mfg.empty())
+        return {};
+
+    std::string mfgUpper = mfg;
+    std::string modelUpper = collName;
+    std::transform(mfgUpper.begin(), mfgUpper.end(), mfgUpper.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    std::transform(modelUpper.begin(), modelUpper.end(), modelUpper.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+
+    if (outModelLower) {
+        *outModelLower = collName;
+        std::transform(outModelLower->begin(), outModelLower->end(), outModelLower->begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    }
+
+    char keyBuf[128]{};
+    std::snprintf(keyBuf, sizeof(keyBuf), "CARNAME_%s_%s", mfgUpper.c_str(), modelUpper.c_str());
+    if (const char* loc = TryLocalizedKey(keyBuf))
+        return loc;
+
+    // Retry with underscores stripped from manufacturer (e.g., ASTON_MARTIN -> ASTONMARTIN)
+    if (mfgUpper.find('_') != std::string::npos) {
+        std::string mfgCompact = mfgUpper;
+        mfgCompact.erase(std::remove(mfgCompact.begin(), mfgCompact.end(), '_'), mfgCompact.end());
+        std::snprintf(keyBuf, sizeof(keyBuf), "CARNAME_%s_%s", mfgCompact.c_str(), modelUpper.c_str());
+        if (const char* loc = TryLocalizedKey(keyBuf))
+            return loc;
+    }
+
+    return {};
+}
+
+/// Builds pvehicleKey -> localized English.bin name map via pvehicle->frontend and frontend->default_car.
+inline void EnsureFrontendVehicleMap()
+{
+    if (g_frontendMapBuilt)
+        return;
+
+    void* db = *reinterpret_cast<void**>(kAddr_AttribDatabase);
+    if (!db)
+        return;
+
+    using GetClass_t = void*(__thiscall*)(void*, std::uint32_t);
+    using GetFirstColl_t = std::uint32_t(__thiscall*)(void*);
+    using GetNextColl_t = std::uint32_t(__thiscall*)(void*, std::uint32_t);
+    using GetColl_t = void*(__thiscall*)(void*, std::uint32_t);
+    using GetAttrPtr_t = void*(__thiscall*)(void*, std::uint32_t, int);
+
+    void* frontendCls = reinterpret_cast<GetClass_t>(kAddr_AttribGetClass)(db, kClassKey_Frontend);
+    if (!frontendCls)
+        return;
+
+    // Pass 1 (Primary): pvehicle (0x4A97EC8F) -> frontend (0x85885722) -> English.bin
+    if (void* pvehCls = reinterpret_cast<GetClass_t>(kAddr_AttribGetClass)(db, kClassKey_PVehicle)) {
+        std::uint32_t pvKey = reinterpret_cast<GetFirstColl_t>(kAddr_AttribGetFirstColl)(pvehCls);
+        while (pvKey) {
+            void* col = reinterpret_cast<GetColl_t>(kAddr_AttribGetColl)(pvehCls, pvKey);
+            while (col) {
+                const auto* bytes = static_cast<const std::uint8_t*>(col);
+                void* parent = *reinterpret_cast<void* const*>(bytes + 0x10);
+                void* layout = *reinterpret_cast<void* const*>(bytes + 0x18);
+
+                struct FakeAttribInst { void* owner; void* collection; void* layoutPtr; };
+                FakeAttribInst inst{ nullptr, col, layout };
+                if (const auto* ref = static_cast<const std::uint32_t*>(
+                        reinterpret_cast<GetAttrPtr_t>(kAddr_AttribGetAttrPtr)(&inst, kFieldHash_Frontend, 0))) {
+                    const std::uint32_t feCollKey = ref[1];
+                    const std::string name = ResolveFrontendCollection(frontendCls, feCollKey);
+                    if (!name.empty())
+                        g_frontendCarNames.emplace(pvKey, name);
+                    break;
+                }
+                col = parent;
+            }
+            pvKey = reinterpret_cast<GetNextColl_t>(kAddr_AttribGetNextColl)(pvehCls, pvKey);
+        }
+    }
+
+    // Pass 2 (Fallback): frontend -> default_car -> English.bin
+    std::uint32_t key = reinterpret_cast<GetFirstColl_t>(kAddr_AttribGetFirstColl)(frontendCls);
+    while (key) {
+        std::uint32_t defaultCarKey = 0;
+        std::string modelLower;
+        const std::string name = ResolveFrontendCollection(frontendCls, key, &defaultCarKey, &modelLower);
+        if (!name.empty()) {
+            if (defaultCarKey && defaultCarKey != 0xDEFA017u)
+                g_frontendCarNames.emplace(defaultCarKey, name);
+            if (!modelLower.empty())
+                g_frontendCarNames.emplace(VltHash32(modelLower), name);
+        }
+        key = reinterpret_cast<GetNextColl_t>(kAddr_AttribGetNextColl)(frontendCls, key);
+    }
+
+    if (!g_frontendCarNames.empty())
+        g_frontendMapBuilt = true;
+}
+
+/// Resolves a vehicle display name directly from its pvehicle VLT key.
+inline std::string ResolveByVehicleKey(std::uint32_t vehicleKey)
+{
+    if (!vehicleKey)
+        return {};
+
+    EnsureFrontendVehicleMap();
+    const auto it = g_frontendCarNames.find(vehicleKey);
+    if (it != g_frontendCarNames.end())
+        return it->second;
+
+    return {};
+}
+
 /// Resolves the localized display name from a CarTypeInfo* entry:
-///   1. Racer vehicles: CARNAME_<ManufacturerName>_<CarTypeName> (or BaseModelName) from Languages\English.bin
-///   2. Fallback (cops/traffic/etc.): CAR_NAME_<CarTypeName> -> CarTypeName
+///   1. Attrib::Gen::frontend map via lowercase CarTypeName VLT hash
+///   2. Racer vehicles: CARNAME_<ManufacturerName>_<CarTypeName> (or BaseModelName) from Languages\English.bin
+///   3. Fallback (cops/traffic/etc.): CAR_NAME_<CarTypeName> -> CarTypeName
 inline const char* ResolveFromCarTypeInfo(const char* carTypeInfo)
 {
     if (!carTypeInfo)
@@ -194,6 +379,16 @@ inline const char* ResolveFromCarTypeInfo(const char* carTypeInfo)
     const char* carTypeName = carTypeInfo;                 // +0x00 char[16]
     const char* baseModelName = carTypeInfo + 0x10;        // +0x10 char[16]
     const char* manufacturerName = carTypeInfo + 0x40;     // +0x40 char[16]
+
+    if (carTypeName[0]) {
+        std::string lower(carTypeName);
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        EnsureFrontendVehicleMap();
+        const auto it = g_frontendCarNames.find(VltHash32(lower));
+        if (it != g_frontendCarNames.end())
+            return it->second.c_str();
+    }
 
     if (manufacturerName[0]) {
         char keyBuf[64]{};

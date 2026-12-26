@@ -10,7 +10,7 @@
 
 namespace {
 
-// Verified speed.exe v1.3 addresses (see IDA_Findings.md)
+// Verified speed.exe v1.3 IDA addresses
 constexpr std::uintptr_t kAddr_TheGameFlowManager     = 0x925E90;
 constexpr std::uintptr_t kAddr_FEDatabase             = 0x91CF90;
 constexpr std::uintptr_t kAddr_cFEng_mInstance        = 0x91CADC;
